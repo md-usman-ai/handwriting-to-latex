@@ -3,57 +3,61 @@ import sys
 from pathlib import Path
 
 import mlflow
-from PIL import Image
+from PIL import Image, ImageOps
 from pix2tex.cli import LatexOCR
 from rapidfuzz.distance import Levenshtein
 
 ROOT = Path("data/unimer/UniMER-Test")
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 100
+MODE = sys.argv[2] if len(sys.argv) > 2 else "raw"  # raw | preproc
 
 images = sorted((ROOT / "hwe").glob("*.png"))
 labels = (ROOT / "hwe.txt").read_text().splitlines()
-print(f"{len(images)} images, {len(labels)} labels")
-assert len(images) == len(labels), "Image/label count mismatch, check format"
+assert len(images) == len(labels)
 
 
-def norm(s: str) -> str:
-    # Remove all whitespace so formatting differences don't count as errors
+def norm(s):
     return re.sub(r"\s+", "", s)
 
 
+def load(path):
+    img = Image.open(path)
+    if MODE == "preproc":
+        img = img.convert("L")
+        img = img.resize((img.width * 3, img.height * 3), Image.BICUBIC)
+        img = ImageOps.expand(img, border=20, fill=255)
+    return img.convert("RGB")
+
+
 model = LatexOCR()
-exact, total_dist, total_len = 0, 0, 0
+exact, capped_cer_sum = 0, 0.0
 failures = []
 
 mlflow.set_experiment("handwriting-to-latex")
-with mlflow.start_run(run_name=f"baseline-pix2tex-hwe-{N}"):
+with mlflow.start_run(run_name=f"baseline-pix2tex-hwe-{N}-{MODE}"):
     mlflow.log_param("model", "pix2tex-pretrained")
-    mlflow.log_param("dataset", "UniMER-Test/hwe")
+    mlflow.log_param("mode", MODE)
     mlflow.log_param("n_samples", N)
 
-    for i, (img_path, gt) in enumerate(zip(images[:N], labels[:N])):
+    for i, (p_img, gt) in enumerate(zip(images[:N], labels[:N])):
         try:
-            pred = model(Image.open(img_path).convert("RGB"))
+            pred = model(load(p_img))
         except Exception as e:
             pred = ""
             print(f"[{i}] error: {e}")
         p, g = norm(pred), norm(gt)
         d = Levenshtein.distance(p, g)
         exact += int(p == g)
-        total_dist += d
-        total_len += max(len(g), 1)
-        if p != g and len(failures) < 10:
-            failures.append((img_path.name, gt, pred))
-        if (i + 1) % 10 == 0:
-            print(f"{i + 1}/{N} done, exact so far: {exact / (i + 1):.2%}")
+        capped_cer_sum += min(d / max(len(g), 1), 1.0)  # capped at 100% per sample
+        if p != g and len(failures) < 5:
+            failures.append((p_img.name, gt, pred))
+        if (i + 1) % 20 == 0:
+            print(f"{i + 1}/{N} exact so far: {exact / (i + 1):.2%}")
 
     exprate = exact / N
-    cer = total_dist / total_len
+    cer = capped_cer_sum / N
     mlflow.log_metric("exprate", exprate)
-    mlflow.log_metric("char_error_rate", cer)
-    print(f"\nExpRate (exact match): {exprate:.2%}")
-    print(f"Char error rate: {cer:.2%}")
-
-    print("\nSample failures:")
+    mlflow.log_metric("capped_cer", cer)
+    print(f"\nMODE={MODE}  ExpRate: {exprate:.2%}  Capped CER: {cer:.2%}")
     for name, gt, pred in failures:
         print(f"- {name}\n  GT:   {gt}\n  PRED: {pred}")
